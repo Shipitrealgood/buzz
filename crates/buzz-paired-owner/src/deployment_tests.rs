@@ -1249,6 +1249,7 @@ async fn deployment_current_revision_refresh_launch_and_exact_retry() {
             .find_map(|result| result.as_ref().ok())
             .unwrap()
     );
+    active_start_tests::exercise(&mut management, &responses, &sent, &owner, &host).await;
     cleanup_tests::exercise(
         &mut management,
         &responses,
@@ -1263,6 +1264,9 @@ async fn deployment_current_revision_refresh_launch_and_exact_retry() {
     peer.abort();
     let _ = peer.await;
 }
+
+#[path = "deployment/active_start_tests.rs"]
+mod active_start_tests;
 
 use cleanup_tests::seed_intent;
 

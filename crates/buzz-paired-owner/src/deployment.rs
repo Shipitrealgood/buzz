@@ -52,6 +52,22 @@ struct Snapshot {
     authority: Authority,
     data: Value,
 }
+fn get_intent(
+    db: &rusqlite::Connection,
+    selected: &str,
+    keys: &Keys,
+    operation: &str,
+) -> Result<Option<Intent>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT data FROM deployment_intents WHERE community=? AND owner=? AND operation_id=?",
+            params![selected, keys.public_key().to_hex(), operation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|r| serde_json::from_str(&r).map_err(Into::into))
+        .transpose()
+}
 impl Device {
     fn deployment_schema(&self) -> Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS deployment_intents(community TEXT NOT NULL,owner TEXT NOT NULL,operation_id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(community,owner,operation_id))")?;
@@ -70,9 +86,7 @@ impl Device {
             buzz_core::host_registry::identifier(operation),
             "invalid operation"
         );
-        let raw: Option<String> = self.db.query_row("SELECT data FROM deployment_intents WHERE community=? AND owner=? AND operation_id=?",params![selected,keys.public_key().to_hex(),operation],|r|r.get(0)).optional()?;
-        raw.map(|r| serde_json::from_str(&r).map_err(Into::into))
-            .transpose()
+        get_intent(&self.db, selected, keys, operation)
     }
     /// Seal exactly the candidate supplied by main, after fresh capability checks,
     /// and atomically retain command plus recoverable main inputs before effects.
@@ -98,6 +112,7 @@ impl Device {
                 status,
                 snapshot,
                 previous: None,
+                existing_start: false,
             },
         )
     }
@@ -113,6 +128,7 @@ impl Device {
             status,
             snapshot,
             previous,
+            existing_start,
         } = req;
         self.deployment_schema()?;
         session(&authority.scope, selected, keys)?;
@@ -142,7 +158,8 @@ impl Device {
             &tx,
             keys,
             &authority,
-            &config.runtime_id,
+            config,
+            existing_start,
             previous.map(|(id, _)| id),
             wall,
         )?;
@@ -285,6 +302,16 @@ impl Device {
         operation: &str,
         event: &Event,
     ) -> Result<DeploymentResult> {
+        self.record_deployment_result(selected, keys, operation, event, false)
+    }
+    fn record_deployment_result(
+        &mut self,
+        selected: &str,
+        keys: &Keys,
+        operation: &str,
+        event: &Event,
+        current: bool,
+    ) -> Result<DeploymentResult> {
         self.deployment_schema()?;
         let tx = self
             .db
@@ -312,6 +339,9 @@ impl Device {
             ) {
                 ensure!(old.id == event.id, "terminal deployment result changed");
             }
+        }
+        if current && r.outcome == buzz_core::host_deployment::Outcome::Applied {
+            reservation::confirm_start(&tx, keys, &intent.protected.authority)?;
         }
         intent.result = Some(serde_json::to_string(event)?);
         tx.execute(
@@ -522,6 +552,7 @@ pub(super) struct Retain<'a> {
     pub(super) command: &'a Command,
     pub(super) status: &'a Status,
     pub(super) snapshot: Value,
+    pub(super) existing_start: bool,
     pub(super) previous: Option<(&'a str, &'a [String])>,
 }
 

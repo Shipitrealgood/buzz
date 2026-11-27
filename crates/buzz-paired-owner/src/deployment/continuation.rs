@@ -80,11 +80,12 @@ impl Management {
         let keys = signer()?;
         let evidence = reconcile(&keys, &intent, &reply.data)?;
         if let Some(raw) = reply.data["result"].as_str() {
-            device.deployment_result(
+            device.record_deployment_result(
                 &self.community,
                 &keys,
                 operation,
                 &serde_json::from_str(raw)?,
+                evidence.current,
             )?;
         }
         if evidence.admitted && intent.phase == 2 {
@@ -323,6 +324,7 @@ impl Management {
             candidate.is_some() || snapshot == expected,
             "saved setup configuration changed"
         );
+        let existing_start = candidate.is_some();
         let mut next_config = *candidate.unwrap_or(config);
         next_config.model = model;
         if let Some(next_effort) = effort {
@@ -351,6 +353,7 @@ impl Management {
                 status,
                 snapshot,
                 previous: Some((previous, &absent_peers)),
+                existing_start,
             },
         )
     }

@@ -1,6 +1,6 @@
 //! Durable pre-attestation reservation, custody, desired profile, and tombstone state.
 use super::*;
-use buzz_core::host_deployment::validate_scope;
+use buzz_core::host_deployment::{validate_scope, Deploy, ModelSelection};
 use buzz_core::host_registry::{identifier as valid_id, object as decode_obj};
 use buzz_core::paired_message::{display_name, runtime_id, Policy, Scope};
 use buzz_core::private_managed_agent::validate_auth_tag;
@@ -88,6 +88,28 @@ pub struct DesiredProfile {
     pub updated_at: u64,
 }
 
+/// Desktop-local selections for the next explicit Start of this identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchSettings {
+    /// Exact installed harness model ID.
+    pub model: String,
+    /// Optional Thinking selection. None selects Automatic.
+    pub effort: Option<String>,
+    /// Owner-authored instructions for this agent.
+    pub instructions: Option<String>,
+}
+
+impl LaunchSettings {
+    fn apply(&self, config: &mut Deploy) {
+        config.model = ModelSelection::Selected {
+            id: self.model.clone(),
+        };
+        config.effort = self.effort.clone();
+        config.system_prompt = self.instructions.clone();
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReservationSecret {
@@ -99,6 +121,12 @@ struct ReservationSecret {
     nip_oa: Option<Vec<String>>,
     picture: Option<String>,
     config: ReservationConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_launch_settings: Option<LaunchSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    draft_in_flight: bool,
     desired_profile: Option<DesiredProfile>,
     last_profile_created_at: Option<u64>,
     profile_synced: bool,
@@ -123,6 +151,10 @@ pub struct Reservation {
     pub nip_oa: Option<Vec<String>>,
     pub picture: Option<String>,
     pub config: ReservationConfig,
+    /// Unapplied selections saved on this device, scoped to this reservation.
+    pub saved_launch_settings: Option<LaunchSettings>,
+    applied_operation_id: Option<String>,
+    draft_in_flight: bool,
     pub desired_profile: Option<DesiredProfile>,
     pub last_profile_created_at: Option<u64>,
     pub profile_synced: bool,
@@ -167,6 +199,9 @@ fn seal(k: &Keys, r: &Reservation) -> Result<String> {
         nip_oa: r.nip_oa.clone(),
         picture: r.picture.clone(),
         config: r.config.clone(),
+        saved_launch_settings: r.saved_launch_settings.clone(),
+        applied_operation_id: r.applied_operation_id.clone(),
+        draft_in_flight: r.draft_in_flight,
         desired_profile: r.desired_profile.clone(),
         last_profile_created_at: r.last_profile_created_at,
         profile_synced: r.profile_synced,
@@ -216,6 +251,9 @@ fn open(k: &Keys, r: &Row<'_>) -> Result<(Reservation, u64)> {
         nip_oa: s.nip_oa.take(),
         picture: s.picture.take(),
         config: s.config.clone(),
+        saved_launch_settings: s.saved_launch_settings.take(),
+        applied_operation_id: s.applied_operation_id.take(),
+        draft_in_flight: s.draft_in_flight,
         desired_profile: s.desired_profile.take(),
         last_profile_created_at: s.last_profile_created_at,
         profile_synced: s.profile_synced,
@@ -262,7 +300,8 @@ pub(super) fn link_deployment(
     tx: &Transaction<'_>,
     keys: &Keys,
     authority: &Authority,
-    runtime: &str,
+    config: &Deploy,
+    existing_start: bool,
     previous: Option<&str>,
     wall: u64,
 ) -> Result<bool> {
@@ -284,7 +323,7 @@ pub(super) fn link_deployment(
         authority.action == buzz_core::host_deployment::Action::Deploy
             && reservation.scope == *scope
             && reservation.agent == authority.agent
-            && reservation.runtime_id == runtime,
+            && reservation.runtime_id == config.runtime_id,
         "reservation placement mismatch"
     );
     if reservation.operation_id.as_deref() == Some(&authority.operation_id) {
@@ -298,14 +337,84 @@ pub(super) fn link_deployment(
         reservation.operation_id.as_deref() == previous
             && match previous {
                 None => reservation.state == Reserved && authority.expected_revision == 0,
-                Some(_) => reservation.state == Prepared,
+                Some(_) =>
+                    reservation.state == Prepared || (reservation.state == Active && existing_start),
             },
         "reservation deployment predecessor changed"
     );
-    reservation.state = Prepared;
+    if reservation.state == Active {
+        let mut expected = applied_config(tx, keys, &reservation)?;
+        if let Some(draft) = &reservation.saved_launch_settings {
+            draft.apply(&mut expected);
+        }
+        expected.catalog_revision = config.catalog_revision.clone();
+        ensure!(expected.as_ref() == config, "saved launch settings changed");
+        // Keep the last confirmed operation when replacing the legacy single link.
+        if reservation.applied_operation_id.is_none() {
+            reservation.applied_operation_id = reservation.operation_id.clone();
+        }
+        reservation.draft_in_flight = reservation.saved_launch_settings.is_some();
+    } else {
+        reservation.state = Prepared;
+    }
     reservation.operation_id = Some(authority.operation_id.clone());
     save_row(tx, keys, &reservation, profile_ts, wall)?;
     Ok(previous.is_none())
+}
+
+fn applied_config(db: &rusqlite::Connection, keys: &Keys, r: &Reservation) -> Result<Box<Deploy>> {
+    ensure!(r.state == Active, "agent has no active placement");
+    let id = r
+        .applied_operation_id
+        .as_ref()
+        .or(r.operation_id.as_ref())
+        .context("missing applied operation")?;
+    let intent = get_intent(db, &r.scope.community, keys, id)?.context("missing applied intent")?;
+    let a = &intent.protected.authority;
+    ensure!(
+        a.agent == r.agent && a.scope == r.scope && a.operation_id == *id,
+        "agent deployment mismatch"
+    );
+    validate_materialization(&r.scope.community, keys, &intent)?;
+    let Command::Deploy { config, .. } =
+        wire::restore_command(keys, a, &intent.protected.ciphertext)?
+    else {
+        bail!("missing applied deployment");
+    };
+    ensure!(config.runtime_id == r.runtime_id, "agent runtime mismatch");
+    Ok(config)
+}
+
+// Called atomically with a validated Applied receipt from a fresh current read.
+pub(super) fn confirm_start(tx: &Transaction<'_>, keys: &Keys, a: &Authority) -> Result<()> {
+    let Some((mut r, ts)) = q_one(
+        tx,
+        keys,
+        "agent",
+        params![
+            a.scope.community,
+            keys.public_key().to_hex(),
+            a.agent.to_hex()
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    if r.state == Active
+        && r.scope == a.scope
+        && r.operation_id.as_ref() == Some(&a.operation_id)
+        && r.applied_operation_id
+            .as_ref()
+            .is_some_and(|id| id != &a.operation_id)
+    {
+        r.applied_operation_id = Some(a.operation_id.clone());
+        if r.draft_in_flight {
+            r.saved_launch_settings = None;
+            r.draft_in_flight = false;
+        }
+        save_row(tx, keys, &r, ts, now()?)?;
+    }
+    Ok(())
 }
 
 impl Device {
@@ -438,6 +547,9 @@ impl Device {
             nip_oa: None,
             picture: req.picture.clone(),
             config: cfg,
+            saved_launch_settings: None,
+            applied_operation_id: None,
+            draft_in_flight: false,
             desired_profile: Some(DesiredProfile {
                 name: trimmed.into(),
                 picture: req.picture,
@@ -455,6 +567,45 @@ impl Device {
         )?;
         tx.commit()?;
         Ok(res)
+    }
+
+    /// Read launch settings from the last applied deployment, including legacy Active rows.
+    pub fn applied_launch_settings(
+        &self,
+        s: &str,
+        k: &Keys,
+        agent: &PublicKey,
+    ) -> Result<LaunchSettings> {
+        let r = self
+            .reservation(s, k, agent)?
+            .context("missing agent reservation")?;
+        let cfg = applied_config(&self.db, k, &r)?;
+        let ModelSelection::Selected { id } = cfg.model else {
+            bail!("applied deployment has no selected model");
+        };
+        Ok(LaunchSettings {
+            model: id,
+            effort: cfg.effort,
+            instructions: cfg.system_prompt,
+        })
+    }
+
+    /// Save a complete local draft without contacting the host or retaining a deployment.
+    pub fn save_launch_settings(
+        &mut self,
+        s: &str,
+        k: &Keys,
+        agent: &PublicKey,
+        settings: LaunchSettings,
+    ) -> Result<Reservation> {
+        self.mutate(s, k, agent, |tx, r, _, _| {
+            let mut cfg = applied_config(tx, k, r)?;
+            settings.apply(&mut cfg);
+            cfg.validate()?;
+            r.saved_launch_settings = Some(settings);
+            r.draft_in_flight = false;
+            Ok(true)
+        })
     }
 
     pub fn reservation(&self, s: &str, k: &Keys, a: &PublicKey) -> Result<Option<Reservation>> {
@@ -602,6 +753,8 @@ impl Device {
         let ah = a.to_hex();
         self.mutate(s, k, a, |tx, r, _, wall| {
             (r.state, r.pending_name, r.agent_nsec, r.nip_oa) = (Retired, None, None, None);
+            r.saved_launch_settings = None;
+            r.draft_in_flight = false;
             r.retired_at.get_or_insert(wall);
             r.retired_via.get_or_insert_with(|| via.into());
             if let Some(id) = op {
