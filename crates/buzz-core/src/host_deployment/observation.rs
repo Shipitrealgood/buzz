@@ -105,6 +105,15 @@ pub fn validate_models(c: &AgentModelsResponse) -> Result<()> {
             .as_deref()
             .is_some_and(|s| !text(s, 256))
         || c.selected_model.as_deref().is_some_and(|s| !text(s, 256))
+        || c.thinking_levels.as_ref().is_some_and(|levels| {
+            let mut values = std::collections::BTreeSet::new();
+            levels.len() > 32
+                || (!levels.is_empty()
+                    && !c.selected_model.as_ref().is_some_and(|id| ids.contains(id)))
+                || levels.iter().any(|l| {
+                    !text(&l.value, 256) || !text(&l.name, 128) || !values.insert(&l.value)
+                })
+        })
         || c.supports_switching != !c.models.is_empty()
     {
         return Err(Error);

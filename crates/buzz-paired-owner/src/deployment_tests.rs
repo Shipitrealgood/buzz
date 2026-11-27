@@ -308,6 +308,7 @@ async fn deployment_current_revision_refresh_launch_and_exact_retry() {
         .unwrap()
         .is_empty());
     let catalog = buzz_core::agent_models::AgentModelsResponse {
+        thinking_levels: None,
         agent_name: "Grok".into(),
         agent_version: "fixture".into(),
         supports_switching: true,
@@ -1744,6 +1745,7 @@ async fn continue_deployment_with_effort_updates_effort_field() {
         )
         .is_err());
     let catalog = buzz_core::agent_models::AgentModelsResponse {
+        thinking_levels: None,
         agent_name: "Claude".into(),
         agent_version: "1.0".into(),
         supports_switching: true,

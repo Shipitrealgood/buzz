@@ -256,8 +256,12 @@ async fn finite_inner(
         if notify_started {
             notify(&context.notify)?;
         }
-        let (models, readiness, availability) =
-            discover_models(context, rt, execution.deadline, policy).await?;
+        let (mut models, readiness, availability) =
+            discover_models(context, rt, execution.deadline, policy, None).await?;
+        // Agent observations use the existing bounded deployment payload.
+        if let Models::Available { catalog } = &mut models {
+            catalog.thinking_levels = None;
+        }
         result.models = models;
         result.readiness = readiness;
         result.availability = availability;
@@ -304,6 +308,7 @@ pub async fn discover_models(
     rt: &crate::Runtime,
     deadline: u64,
     policy: NetworkPolicy,
+    model_id: Option<&str>,
 ) -> Result<(
     Models,
     Option<buzz_core::harness::Readiness>,
@@ -340,12 +345,34 @@ pub async fn discover_models(
         .args(["models", "--json"])
         .env("BUZZ_ACP_AGENT_COMMAND", &rt.adapter.path)
         .env("BUZZ_ACP_AGENT_ARGS", rt.args.join(","));
+    if let Some(model) = model_id {
+        command.arg(format!("--for-model={model}"));
+    }
     let (out, failure, success) =
         capture_finite(context, &mut command, deadline, false, None).await?;
     let parsed = if success {
         serde_json::from_slice::<serde_json::Value>(&out)
             .ok()
-            .map(|raw| buzz_core::agent_models::normalize_agent_models(&raw, None))
+            .and_then(|raw| {
+                let mut catalog = buzz_core::agent_models::normalize_agent_models(
+                    &raw,
+                    model_id.map(str::to_owned),
+                );
+                if let Some(model) = model_id {
+                    if raw["thinkingModel"].as_str() != Some(model) {
+                        return None;
+                    }
+                    catalog.models.retain(|m| m.id == model);
+                    if catalog.models.is_empty() {
+                        return None;
+                    }
+                    catalog.thinking_levels =
+                        Some(serde_json::from_value(raw.get("thinkingLevels")?.clone()).ok()?);
+                } else if raw["thinkingLevels"].is_array() {
+                    catalog.thinking_levels = Some(Vec::new());
+                }
+                Some(catalog)
+            })
     } else {
         None
     };

@@ -246,10 +246,11 @@ impl Host {
         use crate::runtime_context::{discover_models, Context, NetworkPolicy};
         use buzz_core::host_deployment::observation::{Models, UnavailableReason};
         let keys = self.store.keys()?;
-        let (h, request) = {
+        let (h, request, model_id) = {
             let tx = self.store.tx()?;
             let (scope, ack, state) = store::binding(&tx, g, keys.public_key())?;
-            let (h, Body::ModelsQuery { request }) = wire::open(&keys, &scope, e, clock.wall)?
+            let (h, Body::ModelsQuery { request, model_id }) =
+                wire::open(&keys, &scope, e, clock.wall)?
             else {
                 anyhow::bail!("invalid models query")
             };
@@ -267,7 +268,7 @@ impl Host {
                 return Ok(());
             }
             tx.commit()?;
-            (h, request)
+            (h, request, model_id)
         };
         ensure!(
             catalog.community.as_deref() == Some(&h.community)
@@ -293,7 +294,13 @@ impl Host {
         let deadline = h.expires_at.saturating_sub(2);
         let (models, readiness, availability) = tokio::time::timeout(
             std::time::Duration::from_secs(deadline.saturating_sub(clock.refresh()?.wall)),
-            discover_models(&context, rt, deadline, NetworkPolicy::TrustedAccount),
+            discover_models(
+                &context,
+                rt,
+                deadline,
+                NetworkPolicy::TrustedAccount,
+                model_id.as_deref(),
+            ),
         )
         .await??;
         let current = clock.refresh()?;

@@ -6352,6 +6352,52 @@ async fn run_authenticate(args: AuthenticateArgs) -> Result<()> {
     }
 }
 
+/// Use only the target model's session options. A switch may succeed without
+/// returning a new snapshot, in which case the only safe choice is Automatic.
+async fn model_thinking(
+    client: &mut AcpClient,
+    session: &acp::SessionNewResponse,
+    desired: &str,
+) -> Result<Vec<buzz_core::agent_models::ThinkingLevel>, acp::AcpError> {
+    let method = acp::resolve_model_switch_method(&session.raw, desired)
+        .ok_or_else(|| acp::AcpError::Protocol("selected model unavailable".into()))?;
+    let switched;
+    let snapshot = if acp::current_model(&session.raw) == Some(desired) {
+        &session.raw
+    } else {
+        let pool::ModelSwitchOutcome::Applied(reply) =
+            pool::apply_model_switch(client, &session.session_id, desired, &method).await?
+        else {
+            return Err(acp::AcpError::Protocol("selected model rejected".into()));
+        };
+        if acp::current_model(&reply).is_some_and(|id| id != desired) {
+            return Err(acp::AcpError::Protocol(
+                "adapter selected a different model".into(),
+            ));
+        }
+        switched = reply;
+        &switched
+    };
+    let options =
+        acp::thought_level_option(snapshot).and_then(|(_, opt)| opt["options"].as_array());
+    let mut levels = Vec::new();
+    for item in options.into_iter().flatten() {
+        let choices = item["options"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(item));
+        for choice in choices {
+            if let Some(value) = choice["value"].as_str() {
+                levels.push(buzz_core::agent_models::ThinkingLevel {
+                    value: value.into(),
+                    name: choice["name"].as_str().unwrap_or(value).into(),
+                });
+            }
+        }
+    }
+    Ok(levels)
+}
+
 /// Flow: spawn → initialize → session/new → print models → shutdown.
 /// No relay connection, no MCP servers, no subscriptions. ~2-5s total.
 async fn run_models(args: ModelsArgs) -> Result<()> {
@@ -6376,11 +6422,15 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
     let protocol_result = tokio::time::timeout(MODELS_TIMEOUT, async {
         let init = client.initialize().await?;
         let session = client.session_new_full(&cwd, vec![], None, None).await?;
-        Ok::<_, acp::AcpError>((init, session))
+        let thinking = match &args.for_model {
+            Some(model) => model_thinking(&mut client, &session, model).await?,
+            None => vec![],
+        };
+        Ok::<_, acp::AcpError>((init, session, thinking))
     })
     .await;
 
-    let (init_result, session_resp) = match protocol_result {
+    let (init_result, session_resp, thinking) = match protocol_result {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => {
             client.shutdown().await;
@@ -6413,8 +6463,10 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
     let model_state = extract_model_state(&session_resp.raw);
 
     if args.json {
-        // Structured JSON output — consumed by Phase 3 `get_agent_models`.
+        // Only emit model-specific choices after the adapter confirmed the selection.
         let output = serde_json::json!({
+            "thinkingModel": args.for_model,
+            "thinkingLevels": thinking,
             "agent": {
                 "name": agent_name,
                 "version": agent_version,

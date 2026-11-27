@@ -16,8 +16,21 @@ pub struct AgentModelsResponse {
     pub agent_default_model: Option<String>,
     /// The user's persisted model selection (from ManagedAgentRecord.model).
     pub selected_model: Option<String>,
+    /// Present for hosts supporting model-specific Thinking lookup. Levels belong
+    /// only to selected_model; an untargeted list advertises support with an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<Vec<ThinkingLevel>>,
     /// Whether this agent supports model switching.
     pub supports_switching: bool,
+}
+
+/// One selectable ACP thought level. Preserve the adapter's value and display name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingLevel {
+    /// Opaque value sent back to the harness.
+    pub value: String,
+    /// Label from the adapter.
+    pub name: String,
 }
 
 /// A single model available from an agent.
@@ -115,6 +128,7 @@ pub fn normalize_agent_models(
         agent_version,
         models,
         agent_default_model,
+        thinking_levels: None,
         selected_model: persisted_model,
         supports_switching,
     }

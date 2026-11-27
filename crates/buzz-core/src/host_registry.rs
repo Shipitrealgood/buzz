@@ -124,6 +124,9 @@ pub enum Body {
     ModelsQuery {
         /// Exact selected runtime and enrollment.
         request: ModelsQuery,
+        /// Optional model whose own Thinking levels are requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
     },
     /// Correlated host response, never execution authority.
     Models {
@@ -173,7 +176,12 @@ impl Body {
                     && matches!(state.as_str(), "active" | "revoked")
                     && crate::paired_message::display_name(label)
             }
-            Self::ModelsQuery { request } => request.valid(),
+            Self::ModelsQuery { request, model_id } => {
+                request.valid()
+                    && model_id.as_deref().is_none_or(|s| {
+                        !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+                    })
+            }
             Self::Models { result } => {
                 result.request.valid()
                     && match &result.models {
@@ -454,7 +462,7 @@ pub fn open(keys: &Keys, scope: &Scope, e: &Event, now: u64) -> Result<(Header, 
         Body::PairAck { claim_id } if h.parent.as_ref() != Some(claim_id) => {
             return Err(Error::Message)
         }
-        Body::ModelsQuery { request } if h.parent.as_ref() != Some(&request.ack_id) => {
+        Body::ModelsQuery { request, .. } if h.parent.as_ref() != Some(&request.ack_id) => {
             return Err(Error::Message)
         }
         Body::Models { result }
@@ -674,6 +682,7 @@ mod tests {
             catalog_revision: "33".repeat(32),
         };
         let body = Body::ModelsQuery {
+            model_id: None,
             request: request.clone(),
         };
         let query = seal(

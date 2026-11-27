@@ -865,6 +865,21 @@ impl Registry {
     where
         F: Fn() -> Result<Keys>,
     {
+        self.models_for(signer, scope, runtime, revision, None)
+            .await
+    }
+    /// Query the installed harness, optionally selecting one model in the discovery session.
+    pub async fn models_for<F>(
+        &mut self,
+        signer: &F,
+        scope: &Scope,
+        runtime: &str,
+        revision: &str,
+        model_id: Option<&str>,
+    ) -> Result<wire::HostModels>
+    where
+        F: Fn() -> Result<Keys>,
+    {
         session(scope, &self.community, &signer()?)?;
         self.subscribe(&signer()?).await?;
         let page = self
@@ -901,6 +916,7 @@ impl Registry {
             &signer()?,
             scope,
             Body::ModelsQuery {
+                model_id: model_id.map(str::to_owned),
                 request: request.clone(),
             },
             random()?,
@@ -946,6 +962,20 @@ impl Registry {
                                     && result.observed_at.saturating_add(30) >= issued,
                                 "models response mismatch"
                             );
+                            if let (
+                                Some(id),
+                                buzz_core::host_deployment::observation::Models::Available {
+                                    catalog,
+                                },
+                            ) = (model_id, &result.models)
+                            {
+                                ensure!(
+                                    catalog.selected_model.as_deref() == Some(id)
+                                        && catalog.thinking_levels.is_some()
+                                        && catalog.models.iter().any(|m| m.id == id),
+                                    "model selection mismatch"
+                                );
+                            }
                             session(scope, &self.community, &signer()?)?;
                             return Ok(result);
                         }
@@ -1040,6 +1070,8 @@ mod registration_adapter_tests {
         use futures_util::{SinkExt, StreamExt};
         for fault in [
             "ok",
+            "target",
+            "wrong model",
             "runtime",
             "revision",
             "nonce",
@@ -1086,8 +1118,13 @@ mod registration_adapter_tests {
                     let message: Value = serde_json::from_str(text).unwrap();
                     if message[0] == "EVENT" {
                         let e: Event = serde_json::from_value(message[1].clone()).unwrap();
-                        let (request_header, Body::ModelsQuery { mut request }) =
-                            wire::open(&host, &served_scope, &e, issued).unwrap()
+                        let (
+                            request_header,
+                            Body::ModelsQuery {
+                                mut request,
+                                model_id,
+                            },
+                        ) = wire::open(&host, &served_scope, &e, issued).unwrap()
                         else {
                             panic!("request")
                         };
@@ -1105,10 +1142,28 @@ mod registration_adapter_tests {
                         if fault == "host" {
                             reply_scope.host = other.public_key();
                         }
+                        use buzz_core::host_deployment::observation::Models;
+                        let models = if let Some(model) = model_id {
+                            assert_eq!(model, "chosen");
+                            let id = if fault == "wrong model" {
+                                "other"
+                            } else {
+                                &model
+                            };
+                            let raw = json!({"unstable":{"availableModels":[{"modelId":id}]}});
+                            let mut catalog = buzz_core::agent_models::normalize_agent_models(
+                                &raw,
+                                Some(id.into()),
+                            );
+                            catalog.thinking_levels = Some(vec![]);
+                            Models::Available { catalog }
+                        } else {
+                            Models::Empty
+                        };
                         let result = wire::HostModels {
                             request,
                             observed_at: issued,
-                            models: buzz_core::host_deployment::observation::Models::Empty,
+                            models,
                             readiness: buzz_core::harness::Readiness::LoggedIn,
                             availability: buzz_core::harness::AcpAvailabilityStatus::Available,
                         };
@@ -1182,15 +1237,16 @@ mod registration_adapter_tests {
                     .unwrap();
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
-                registry.models(
+                registry.models_for(
                     &|| Ok(owner.clone()),
                     &scope,
                     "main/claude",
                     &"11".repeat(32),
+                    matches!(fault, "target" | "wrong model").then_some("chosen"),
                 ),
             )
             .await;
-            if fault == "ok" {
+            if matches!(fault, "ok" | "target") {
                 assert!(matches!(&result, Ok(Ok(_))), "{fault}: {result:?}");
             } else {
                 assert!(!matches!(result, Ok(Ok(_))), "{fault}");

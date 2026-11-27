@@ -2277,17 +2277,32 @@ pub fn extract_model_state(result: &serde_json::Value) -> Option<serde_json::Val
 /// the spawn-scoped effort application forwards the adapter's real id. Accepts both
 /// `configId` (ACP spec) and `id` (claude-agent-acp), matching the model-switch path.
 pub fn extract_thought_level_config_id(result: &serde_json::Value) -> Option<String> {
-    let arr = result["configOptions"].as_array()?;
-    for opt in arr {
-        if opt.get("category").and_then(|c| c.as_str()) == Some("thought_level") {
-            let config_id = opt
-                .get("configId")
-                .or_else(|| opt.get("id"))
-                .and_then(|v| v.as_str())?;
-            return Some(config_id.to_string());
-        }
-    }
-    None
+    thought_level_option(result).map(|(id, _)| id.to_owned())
+}
+
+/// A thought level is selectable when the adapter supplies a config id for it.
+pub(crate) fn thought_level_option(
+    result: &serde_json::Value,
+) -> Option<(&str, &serde_json::Value)> {
+    let opt = result["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|opt| opt["category"] == "thought_level")?;
+    let id = opt.get("configId").or_else(|| opt.get("id"))?.as_str()?;
+    Some((id, opt))
+}
+
+/// The current model as reported by the adapter, preferring stable config options.
+pub fn current_model(result: &serde_json::Value) -> Option<&str> {
+    result["configOptions"]
+        .as_array()
+        .and_then(|options| {
+            options
+                .iter()
+                .filter(|opt| opt["category"] == "model")
+                .find_map(|opt| opt["currentValue"].as_str())
+        })
+        .or_else(|| result["models"]["currentModelId"].as_str())
 }
 
 /// Match a desired model ID against a fresh `session/new` response.

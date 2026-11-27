@@ -1688,22 +1688,8 @@ async fn create_session_and_apply_model(
         // taking it here keeps a leftover flag from firing a spurious success
         // on some later unrelated session.
         let pending_ack = std::mem::take(&mut agent.desired_model_pending_ack);
-        let declared_current = extract_model_config_options(&resp.raw)
-            .into_iter()
-            .find_map(|o| {
-                o.get("currentValue")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                extract_model_state(&resp.raw).and_then(|state| {
-                    state
-                        .get("currentModelId")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                })
-            });
-        if agent.strict_model && declared_current.as_deref() == Some(desired.as_str()) {
+        let declared_current = crate::acp::current_model(&resp.raw);
+        if agent.strict_model && declared_current == Some(desired.as_str()) {
             None
         } else {
             match resolve_model_switch_method(&resp.raw, desired) {
@@ -1973,7 +1959,7 @@ fn mcp_servers_with_git_origin(
 /// the caller needs to know whether the session is now on the target model
 /// before deciding what capabilities to cache and whether to surface a failure.
 #[derive(Debug)]
-enum ModelSwitchOutcome {
+pub(crate) enum ModelSwitchOutcome {
     /// The adapter accepted the switch. Carries the RPC response value, which
     /// may include refreshed `configOptions` for the target model.
     Applied(serde_json::Value),
@@ -1990,7 +1976,7 @@ enum ModelSwitchOutcome {
 /// non-fatal but distinct from success: it returns [`ModelSwitchOutcome::Rejected`]
 /// so the caller preserves pre-switch capabilities and tells Desktop the pick
 /// failed instead of silently claiming the switch landed.
-async fn apply_model_switch(
+pub(crate) async fn apply_model_switch(
     acp: &mut AcpClient,
     session_id: &str,
     desired: &str,

@@ -185,6 +185,10 @@ impl std::fmt::Display for PermissionMode {
     about = "Query available models from the configured agent"
 )]
 pub struct ModelsArgs {
+    /// Inspect the Thinking choices on this exact model in a temporary session.
+    #[arg(long, requires = "json")]
+    pub for_model: Option<String>,
+
     /// Agent binary to spawn (e.g. "goose", "claude-agent-acp", "codex-acp").
     #[command(flatten)]
     pub agent: AuthAgentArgs,

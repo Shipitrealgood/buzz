@@ -35,11 +35,17 @@ for line in sys.stdin:
         result = {"protocolVersion": int(os.environ.get("TASK_AGENT_PROTOCOL", "2")),
                   "agentInfo": {"name": "task-test"}, "agentCapabilities": {}}
     elif method == "session/new":
+        if mode == "model-thinking":
+            options[1]["options"] = [{"value": "low", "name": "Low"}]
         if mode == "session-hang":
             time.sleep(120)
         result = {"sessionId": "fresh-" + str(os.getpid()), "configOptions": options, "modes": {"availableModes": [{"id": "bypassPermissions"}]}}
     elif method == "session/set_config_option":
-        result = {"configOptions": options}
+        if mode == "model-thinking":
+            assert msg["params"]["configId"] == "model" and msg["params"]["value"] == "chosen"
+            options[0]["currentValue"] = "chosen"
+            options[1]["options"] = [{"value": "deep", "name": "Deep reasoning"}]
+        result = {} if mode == "no-switch-snapshot" else {"configOptions": options}
     elif method == "session/prompt":
         prompt_id = msg["id"]
         if mode in ("turn-hang", "descendant-turn", "ignore-cancel"):

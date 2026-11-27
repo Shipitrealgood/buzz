@@ -818,7 +818,7 @@ for line in sys.stdin:
  if m.get('method')=='initialize': r={'protocolVersion':1,'agentInfo':{'name':'synthetic','version':'1'},'agentCapabilities':{}}
  elif m.get('method')=='session/new':
   assert m['params'].get('mcpServers',[])==[]
-  r={'sessionId':'s','configOptions':[{'category':'model','id':'model','currentValue':'chosen','type':'select','options':[{'value':'chosen','name':'Chosen'}]}]}
+  r={'sessionId':'s','configOptions':[{'category':'model','id':'model','currentValue':'chosen','type':'select','options':[{'value':'chosen','name':'Chosen'}]},{'category':'thought_level','id':'effort','options':[{'value':'deep','name':'Deep reasoning'}]}]}
  else: raise AssertionError(str(m.get('method')))
  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)
 "#,
@@ -829,9 +829,9 @@ for line in sys.stdin:
         &format!(
             r#"#!/usr/bin/python3
 import os,sys,json,socket
-if sys.argv[1:]==['models','--json']:
+if sys.argv[1:3]==['models','--json']:
  open('discovery-invoked','a').write('.')
- os.execv({acp:?},[{acp:?},'models','--json'])
+ os.execv({acp:?},[{acp:?},*sys.argv[1:]])
 assert sys.argv[1:]==[]
 assert os.getcwd()=={workspace:?}
 assert os.environ['HOME']=={home:?}
@@ -843,6 +843,7 @@ assert os.environ['BUZZ_ACP_AGENT_COMMAND']=={adapter:?}
 assert os.environ['BUZZ_ACP_AGENT_ARGS']==''
 assert os.environ['BUZZ_ACP_RESPOND_TO']=='owner-only'
 assert os.environ['BUZZ_ACP_MODEL']=='chosen'
+if {host_first}: assert os.environ['BUZZ_ACP_EFFORT_LEVEL']=='deep'
 assert os.environ['BUZZ_ACP_STRICT_MODEL']=='true'
 assert os.environ['BUZZ_ACP_EXIT_AFTER_INACTIVITY']=='0'
 assert os.environ['BUZZ_RELAY_URL']=='wss://fixture.test'
@@ -850,6 +851,7 @@ assert 'GROK_HOME' not in os.environ
 open('conversation-invoked','w').write('checked')
 s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect(os.environ['NOTIFY_SOCKET']);s.send(b'READY=1')
 "#,
+            host_first = if host_first { "True" } else { "False" },
             acp = acp.display().to_string(),
             workspace = workspace.display().to_string(),
             home = cat.local.as_ref().unwrap().home.display().to_string(),
@@ -910,6 +912,7 @@ s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect(os.environ['NOTIFY_S
             &owner,
             &scope,
             Body::ModelsQuery {
+                model_id: None,
                 request: request.clone(),
             },
             "33".repeat(32),
@@ -928,7 +931,10 @@ s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect(os.environ['NOTIFY_S
             let bad = w::seal(
                 &owner,
                 &scope,
-                Body::ModelsQuery { request: wrong },
+                Body::ModelsQuery {
+                    request: wrong,
+                    model_id: None,
+                },
                 "44".repeat(32),
                 Some(ack.id.to_hex()),
                 clock.wall,
@@ -1004,6 +1010,43 @@ s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect(os.environ['NOTIFY_S
                 .file_name()
                 .to_string_lossy()
                 .starts_with(".buzz-action")));
+        host.delivered(&reply.id.to_hex()).unwrap();
+        let target = w::seal(
+            &owner,
+            &scope,
+            Body::ModelsQuery {
+                request: request.clone(),
+                model_id: Some("chosen".into()),
+            },
+            "55".repeat(32),
+            Some(ack.id.to_hex()),
+            clock.wall,
+            clock.wall + 60,
+        )
+        .unwrap();
+        host.receive_models(
+            &scope.generation,
+            &target,
+            &cat,
+            &prepared.instance.revision,
+            &clock,
+        )
+        .await
+        .unwrap();
+        let reply = host.pending().unwrap().remove(0);
+        let (_, Body::Models { result }) = w::open(&owner, &scope, &reply, clock.wall).unwrap()
+        else {
+            panic!("expected model detail");
+        };
+        let Models::Available { catalog } = result.models else {
+            panic!("expected selected model");
+        };
+        assert_eq!(catalog.selected_model.as_deref(), Some("chosen"));
+        let levels = catalog.thinking_levels.unwrap();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].value, "deep");
+        prepared.instance.deployment.as_mut().unwrap().config.effort =
+            Some(levels[0].value.clone());
         host.revoke(&scope.generation, &clock).unwrap();
         assert!(host
             .receive_models(
