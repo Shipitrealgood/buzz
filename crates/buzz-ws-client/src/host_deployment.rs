@@ -24,7 +24,13 @@ impl NostrWsConnection {
             if left.is_zero() {
                 return Err(WsClientError::Timeout);
             }
-            match self.next_event(left).await? {
+            let frame = self.next_event(left).await.map_err(|err| match err {
+                WsClientError::PolicyClose(_) => {
+                    WsClientError::DeploymentReadRefused("relay policy")
+                }
+                other => other,
+            })?;
+            match frame {
                 RelayMessage::Event {
                     subscription_id,
                     event,
@@ -42,9 +48,19 @@ impl NostrWsConnection {
                         .ok_or_else(|| WsClientError::UnexpectedMessage("reply-missing".into()))
                 }
                 RelayMessage::Closed {
-                    subscription_id, ..
+                    subscription_id,
+                    message,
                 } if subscription_id == sub => {
-                    return Err(WsClientError::UnexpectedMessage("read-closed".into()))
+                    // The reason can contain private relay text. Keep only recognized categories.
+                    let reason = match message.split_once(':').map(|(prefix, _)| prefix) {
+                        Some("restricted" | "blocked") => "restricted",
+                        Some("auth-required") => "authentication required",
+                        Some("invalid") => "invalid request",
+                        Some("rate-limited") => "rate limit reached",
+                        _ if message == "error: too many subscriptions" => "too many subscriptions",
+                        _ => return Err(WsClientError::UnexpectedMessage("read-closed".into())),
+                    };
+                    return Err(WsClientError::DeploymentReadRefused(reason));
                 }
                 other => observe(&other)?,
             }

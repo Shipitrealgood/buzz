@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 pub fn operation_error_category(error: &anyhow::Error) -> &'static str {
     use buzz_ws_client::WsClientError;
     match error.downcast_ref::<WsClientError>() {
+        Some(WsClientError::DeploymentReadRefused(_)) => "read-refused",
         Some(WsClientError::UnexpectedMessage(message)) => match message.as_str() {
             "reply-invalid" => "reply-invalid",
             "reply-duplicate" => "reply-duplicate",

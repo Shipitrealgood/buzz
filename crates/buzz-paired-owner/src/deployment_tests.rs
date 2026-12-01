@@ -388,16 +388,13 @@ async fn deployment_current_revision_refresh_launch_and_exact_retry() {
                     .unwrap();
             }
             if msg[0] == "REQ" {
-                if served.lock().unwrap().get("denied") == Some(&Value::Bool(true)) {
+                let closed = served.lock().unwrap()["closed"].as_str().map(str::to_owned);
+                if let Some(reason) = closed {
                     socket
                         .send(tokio_tungstenite::tungstenite::Message::Text(
-                            serde_json::json!([
-                                "CLOSED",
-                                msg[1],
-                                "SECRET_SENTINEL: private denial"
-                            ])
-                            .to_string()
-                            .into(),
+                            serde_json::json!(["CLOSED", msg[1], reason])
+                                .to_string()
+                                .into(),
                         ))
                         .await
                         .unwrap();
@@ -485,7 +482,22 @@ async fn deployment_current_revision_refresh_launch_and_exact_retry() {
         assert_eq!(*event, first.event);
     }
     for (fixture, category) in [
-        (serde_json::json!({"denied":true}), "read-closed"),
+        (
+            serde_json::json!({"closed":"SECRET_SENTINEL: unknown closure"}),
+            "read-closed",
+        ),
+        (
+            serde_json::json!({"closed":"restricted: SECRET_SENTINEL"}),
+            "read-refused",
+        ),
+        (
+            serde_json::json!({"closed":"auth-required: SECRET_SENTINEL"}),
+            "read-refused",
+        ),
+        (
+            serde_json::json!({"closed":"rate-limited: SECRET_SENTINEL"}),
+            "read-refused",
+        ),
         (serde_json::json!({"reply_mode":"invalid"}), "reply-invalid"),
         (
             serde_json::json!({"reply_mode":"duplicate"}),

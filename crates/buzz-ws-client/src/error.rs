@@ -27,6 +27,10 @@ pub enum WsClientError {
     #[error("Connection closed unexpectedly")]
     ConnectionClosed,
 
+    /// A deployment read was explicitly refused. Only a local, fixed reason is retained.
+    #[error("The relay refused the deployment status request ({0}).")]
+    DeploymentReadRefused(&'static str),
+
     /// The relay closed the connection with a policy close (1008), as a
     /// NIP-FI denial does; the string is the close reason.
     #[error("Connection refused by relay policy: {0}")]
